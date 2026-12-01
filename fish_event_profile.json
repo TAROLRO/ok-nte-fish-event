@@ -1,0 +1,44 @@
+{
+  "_version": 1,
+  "_note": "Calibrated from the 2026-12-01 manual-play recording (manual_run_01, 316 frames @2560x1439). All coordinates are fractions of the 2560x1440 game frame unless stated otherwise.",
+  "calibrated": true,
+  "reference_resolution": [2560, 1440],
+  "activity_hotkey": "f5",
+  "market_hotkey": "e",
+  "enter_timeout": 75,
+  "round_timeout": 180,
+  "stall_timeout": 45,
+  "keywords": {
+    "activity": ["活动", "限时", "渔获大作战"],
+    "scene": ["捕获数", "渔获", "当前鱼池"],
+    "market": ["渔获市场", "快捷提交", "高价收购", "刷新倒计时"]
+  },
+  "ocr_zones": {
+    "catch_count": [0.875, 0.79, 0.965, 0.90]
+  },
+  "anchors": {
+    "phone_activity": [0.806, 0.449],
+    "list_x": 0.083,
+    "list_y": 0.55,
+    "activity_item": [0.086, 0.82],
+    "activity_go": [0.876, 0.951],
+    "dialog_blank": [0.5, 0.08],
+    "market_icon": [0.057, 0.274],
+    "quick_submit": [0.796, 0.893]
+  },
+  "fish_detection": {
+    "roi_y0": 0.10,
+    "roi_y1": 0.68,
+    "roi_x0": 0.03,
+    "roi_x1": 0.97,
+    "g_min": 130,
+    "g_minus_r": 45,
+    "g_minus_b": 12,
+    "area_min": 25,
+    "area_max": 700,
+    "w_min": 5,
+    "w_max": 55,
+    "h_min": 5,
+    "h_max": 45
+  }
+}
