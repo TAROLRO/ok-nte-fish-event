@@ -1,9 +1,12 @@
 {
   "file_name": "nte-fish-event",
   "script_name": "渔获大作战·自动捕捞与提交",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "tasks": [
-    ["fish_event_task", "FishEventTask"]
+    [
+      "fish_event_task",
+      "FishEventTask"
+    ]
   ],
   "custom_tabs": []
 }

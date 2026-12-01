@@ -387,13 +387,16 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
             current=getattr(self, "_current_weapon", None),
         )
 
+    # 切换渔具后到左键发射的间隔（秒）。W（渔网）前摇更长，容易没放出来，
+    # 单独给更长的时间（2026-12-02 用户实机反馈调整）。
+    SWITCH_DELAY = {"q": 0.26, "w": 0.38, "e": 0.28}
+
     def _equip_weapon(self, key):
         """切换到指定渔具（Q/W/E 是切换键，粉环标记当前渔具）。
 
-        ⚠ 2026-12-02 关键修复：Q/W/E 不是「直接发射」，而是「切换渔具」，
-        左键才是发射。原实现按完键立刻点左键，切换动画还没生效，点击被
-        吞掉——表现就是「W/E 完全没按出来」。这里切换后等 SWITCH_DELAY
-        让粉环真正移过去，再返回给主循环点击发射。
+        ⚠ Q/W/E 不是「直接发射」，而是「切换渔具」，左键才是发射。
+        切换后必须等粉环真正移过去再点左键，否则点击会被切换动作吞掉。
+        用户实机反馈 W 偶尔放不出来，所以 W 的等待时间给得更长。
         """
         if not key:
             return
@@ -401,8 +404,7 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
             return  # 已经是当前渔具，无需切换
         self.send_key(key, interval=0.2)
         self._current_weapon = key
-        # 等切换动画/粉环生效，否则随后的左键会打在切换动作上
-        self.sleep(0.15)
+        self.sleep(self.SWITCH_DELAY.get(key, 0.28))
 
     def _mark_fired(self, key, fired_at):
         """发射后记录该渔具的冷却（CD 从「发射」起算，不是切换）。"""
@@ -498,16 +500,23 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
         self.operate_click(blank[0], blank[1], interval=1, name="关闭获得弹窗")
         self.sleep(1.0)
 
-        # 2) 准备面板 -> 打开归流鱼舱
+        # 2) 准备面板 -> 打开鱼舱面板 -> **点侧边栏第二项切到【归流鱼舱】**
+        #    2026-12-02 用户反馈：只点「快捷卖鱼」能卖的鱼；必须先切到
+        #    归流鱼舱页（左侧竖排第 2 个橙色箱子图标）才能卖全部。
         icon = anchors.get("market_icon", [0.678, 0.876])
+        side = anchors.get("sidebar_cang", [0.053, 0.334])
         opened = False
         for attempt in range(3):
-            self.operate_click(icon[0], icon[1], interval=1, name="归流鱼舱图标",
+            self.operate_click(icon[0], icon[1], interval=1, name="打开鱼舱面板",
                                restore_cursor=False)
             self.sleep(1.2)
-            if self._ocr_has("归流鱼舱", timeout=2):
+            # 切到侧边栏第二项（归流鱼舱）
+            self.operate_click(side[0], side[1], interval=1, name="切换归流鱼舱",
+                               restore_cursor=False)
+            self.sleep(1.0)
+            if self._ocr_has("归流鱼舱", timeout=2) or self._ocr_has("一键出售", timeout=1):
                 opened = True
-                self.log_info(f"归流鱼舱已打开（第{attempt+1}次）")
+                self.log_info(f"归流鱼舱已就绪（第{attempt+1}次）")
                 break
         if not opened:
             self.log_warning("未能打开归流鱼舱，跳过卖出")

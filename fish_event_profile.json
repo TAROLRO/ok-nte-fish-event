@@ -25,6 +25,7 @@
     "activity_go": [0.876, 0.951],
     "dialog_blank": [0.5, 0.85],
     "market_icon": [0.678, 0.876],
+    "sidebar_cang": [0.053, 0.334],
     "one_click_sell": [0.559, 0.895],
     "sell_confirm": [0.516, 0.556],
     "sell_cancel": [0.326, 0.556],
