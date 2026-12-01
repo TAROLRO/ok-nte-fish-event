@@ -11,10 +11,11 @@
   "keywords": {
     "activity": ["活动", "限时", "渔获大作战"],
     "scene": ["捕获数", "渔获", "当前鱼池"],
-    "market": ["渔获市场", "快捷提交", "高价收购", "刷新倒计时"]
+    "cang": ["归流鱼舱", "一键出售", "出售价"]
   },
   "ocr_zones": {
-    "catch_count": [0.875, 0.79, 0.965, 0.90]
+    "catch_count": [0.875, 0.79, 0.965, 0.90],
+    "stamina": [0.76, 0.03, 0.865, 0.075]
   },
   "anchors": {
     "phone_activity": [0.806, 0.449],
@@ -24,7 +25,10 @@
     "activity_go": [0.876, 0.951],
     "dialog_blank": [0.5, 0.85],
     "market_icon": [0.678, 0.876],
-    "quick_submit": [0.802, 0.897]
+    "one_click_sell": [0.559, 0.895],
+    "sell_confirm": [0.516, 0.556],
+    "sell_cancel": [0.326, 0.556],
+    "start_fishing": [0.875, 0.880]
   },
   "fish_detection": {
     "roi_y0": 0.10,

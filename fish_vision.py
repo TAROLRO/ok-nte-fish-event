@@ -13,6 +13,69 @@ DEFAULTS = {
     "w_min": 5, "w_max": 55, "h_min": 5, "h_max": 45,
 }
 
+# 钓鱼场景技能盘：左下角，按键 Q / W / E（2026-12-02 录制帧 HoughCircles
+# 精确标定：Q(207,1238) r79 粉环、W(436,1240) r72、E(665,1240)）。
+# 注意：大世界右下角另有一套 R/E/Q 通用技能盘，与钓鱼无关，别搞混。
+# 就绪 = 图标清晰纯白；冷却中 = 灰遮罩+白色倒计时数字。
+SKILL_CENTERS = {"q": (207, 1238), "w": (436, 1240), "e": (665, 1240)}
+SKILL_READY_WHITE = 12.0   # 纯白像素占比阈值(%)，实测就绪 20~34%，冷却 0~5%
+
+# 技能冷却（秒）：Q=2s（鱼叉，主输出）、W=5s（渔网）、E=10s（大招）。
+SKILL_CD = {"q": 2.0, "w": 5.0, "e": 10.0}
+SKILL_ORDER = ("q", "w", "e")   # 按 CD 从短到长
+
+# 反应余量：按键到游戏生效有延迟（输入延迟+动画），卡死在 CD 边界
+# 会按在冷却尾巴上白放一发。默认多等 0.2s。
+SKILL_CD_MARGIN = 0.2
+
+
+def choose_weapon(now, ready_at, allowed=("q", "w", "e"), cd=None, current=None):
+    """挑选一个可以发射的渔具，返回 (键名 或 None, 需等待秒数)。
+
+    Q/W/E 是「切换渔具」键，发射靠左键；每个渔具发射后各自进入 CD。
+    纯逻辑、无副作用，便于离线单测。
+      * 就绪 = now >= ready_at[key]；
+      * **优先当前渔具**：已经装好且就绪就不用切换（省 0.15s 切换延时）；
+      * 当前渔具在冷却时，选就绪里 CD 最短的（Q 最高频）；
+      * 全冷却返回 (None, 最近就绪等待时间)。
+    """
+    cd = cd or SKILL_CD
+    keys = [k for k in SKILL_ORDER if k in allowed]
+    ready = [k for k in keys if now >= ready_at.get(k, 0.0)]
+    if ready:
+        if current in ready:
+            return current, 0.0
+        return min(ready, key=lambda k: cd[k]), 0.0
+    waits = [max(0.0, ready_at.get(k, 0.0) - now) for k in keys]
+    return None, (min(waits) if waits else 0.0)
+
+
+def detect_ready_skills(frame_bgr, white_threshold=SKILL_READY_WHITE):
+    """返回就绪的技能键列表，如 ['q','w']（按 Q/W/E 顺序）。
+
+    判据：圆盘中心区域的纯白图标像素占比。就绪时图标是清晰纯白，
+    冷却时叠加灰遮罩+数字，纯白像素骤降。2026-12-02 实测：
+      就绪 white% ≈ 20~34；冷却 white% ≈ 0~5。
+    """
+    if frame_bgr is None:
+        return []
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape[:2]
+    ready = []
+    for key, (cx, cy) in SKILL_CENTERS.items():
+        # 按帧实际尺寸缩放（模板基于 2560x1439）
+        sx, sy = w / 2560.0, h / 1439.0
+        x, y = int(cx * sx), int(cy * sy)
+        r = int(70 * sx)
+        patch = gray[max(0, y - int(38 * sy)):min(h, y + int(22 * sy)),
+                     max(0, x - r):min(w, x + r)]
+        if patch.size == 0:
+            continue
+        white_pct = float((patch > 200).mean()) * 100
+        if white_pct >= white_threshold:
+            ready.append(key)
+    return ready
+
 
 def detect_highlight_fish(frame, config=None):
     """检测海面鲜绿色高亮鱼，返回 [(x,y,w,h,score),...] 原图像素坐标。"""

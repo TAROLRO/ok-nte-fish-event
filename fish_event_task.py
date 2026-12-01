@@ -23,6 +23,7 @@
 
 import json
 import os
+import re
 import time
 from datetime import datetime
 
@@ -33,7 +34,15 @@ from ok import Logger, TaskDisabledException
 from src.tasks.BaseNTETask import BaseNTETask
 from src.tasks.NTEOneTimeTask import NTEOneTimeTask
 
-from fish_vision import detect_highlight_fish
+import importlib
+import fish_vision as _fish_vision
+
+# ok-nte 的 run_task 复用进程模块缓存；改过 fish_vision 后强制重载，
+# 否则会拿到旧版本（2026-12-02 实测 ImportError: detect_ready_skills）。
+_fish_vision = importlib.reload(_fish_vision)
+detect_highlight_fish = _fish_vision.detect_highlight_fish
+detect_ready_skills = _fish_vision.detect_ready_skills
+choose_weapon = _fish_vision.choose_weapon
 
 logger = Logger.get_logger(__name__)
 
@@ -66,10 +75,10 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
     CONF_OBSERVE_ONLY = "仅观察(不点击)"
     CONF_DEBUG_LOG = "调试日志"
 
-    WEAPON_AUTO = "自动轮换 QWE"
-    WEAPON_Q = "只用 Q（鱼叉）"
-    WEAPON_W = "只用 W（渔网）"
-    WEAPON_E = "只用 E（大招）"
+    WEAPON_AUTO = "自动（按CD用QWE）"
+    WEAPON_Q = "只用 Q（2s）"
+    WEAPON_W = "只用 W（5s）"
+    WEAPON_E = "只用 E（10s）"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -82,7 +91,9 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
                 self.CONF_TARGET_CATCH: 60,
                 self.CONF_ROUNDS: 1,
                 self.CONF_FIRE_INTERVAL: 0.35,
-                self.CONF_AUTO_SUBMIT: True,
+                # 默认关闭：卖出会消耗该周都市活力额度、且一期鱼池有限，
+                # 误卖就没有鱼可抓了。需要卖时在面板手动勾选。
+                self.CONF_AUTO_SUBMIT: False,
                 self.CONF_WEAPON_MODE: self.WEAPON_AUTO,
                 self.CONF_OBSERVE_ONLY: False,
                 self.CONF_DEBUG_LOG: False,
@@ -93,8 +104,8 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
                 self.CONF_TARGET_CATCH: "累计捕获达到该数量后停止本轮（0=不按数量停）",
                 self.CONF_ROUNDS: "重复捕捞轮数（0=无限，直到手动停止）",
                 self.CONF_FIRE_INTERVAL: "两次发射之间的最小间隔；技能好了才打得上",
-                self.CONF_AUTO_SUBMIT: "本轮结束后打开渔获市场并点击快捷提交",
-                self.CONF_WEAPON_MODE: "Q/W/E 切换；自动轮换按冷却交替使用",
+                self.CONF_AUTO_SUBMIT: "本轮结束后打开【归流鱼舱】一键出售（会消耗都市活力额度，慎用）",
+                self.CONF_WEAPON_MODE: "自动=按 Q2s/W5s/E10s 的CD选就绪技能(推荐)；指定=仅该键就绪时才发射",
                 self.CONF_OBSERVE_ONLY: "只检测与记录，不发射不点击（用于标定）",
                 self.CONF_DEBUG_LOG: "输出逐帧检测数量等调试信息",
             }
@@ -121,8 +132,12 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
             pass
 
         self._last_fire = 0.0
-        self._weapon_idx = 0
-        self._observe_stats = {"frames": 0, "fish_frames": 0, "fish_total": 0, "fires": 0}
+        self._current_weapon = None   # 当前装备的渔具（粉环位置）
+        self._skill_ready_at = {"q": 0.0, "w": 0.0, "e": 0.0}
+        self._observe_stats = {
+            "frames": 0, "fish_frames": 0, "fish_total": 0,
+            "fires": 0, "waits": 0, "fire_q": 0, "fire_w": 0, "fire_e": 0,
+        }
 
     # ------------------------------------------------------------------
     # MCP run_task 要求这两个钩子；GUI 路径不用它们。
@@ -156,22 +171,17 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
         self.log_info("=== 渔获大作战 启动 ===")
         self.log_info(f"模式: {'仅观察' if observe else '自动'}  目标捕获: {self.config.get(self.CONF_TARGET_CATCH)}")
 
-        # 确认已在钓鱼场景。推荐起点：用户先把游戏停在「渔获大作战」
-        # 活动详情页（能看到粉色「前往」按钮），任务从这里接管最稳定。
+        # 起点改为「钓鱼椅子」页面（准备面板），不再从活动页进入——
+        # 官方没给活动页传送，点击后仍要手动跑过来。
         if not self._in_fishing_scene():
-            if self._on_activity_detail():
-                self.log_info("已在渔获大作战详情页，直接进入")
-                if not self._enter_from_detail():
-                    raise TaskDisabledException("从详情页进入钓鱼场景失败")
-            else:
-                self.log_info("当前不在钓鱼场景，尝试从活动面板进入")
-                if not self._enter_from_activity():
-                    raise TaskDisabledException(
-                        "未能进入钓鱼场景。请把游戏停在「渔获大作战」活动详情页"
-                        "（有粉色「前往」按钮）后重新启动任务"
-                    )
+            if not self._enter_from_chair():
+                raise TaskDisabledException(
+                    "未能进入钓鱼场景。请站在钓鱼椅子旁（出现 F 捕鱼提示）"
+                    "或停在「捕鱼准备」面板后重新启动任务"
+                )
 
         self.start_rounds()
+        stop_reason = None
         try:
             while self.has_remaining_rounds():
                 if not self.begin_round():
@@ -180,16 +190,31 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
                 self._fish_one_round(observe)
 
                 if self.config.get(self.CONF_AUTO_SUBMIT) and not observe:
-                    self._submit_catch()
-                # 关键：必须 add_success() 结束当前轮，否则 has_active_round
-                # 永远为 True，begin_round 每轮都返回 True 导致死循环
-                # （2026-12-02 实测踩坑）。
+                    # 每轮结束都卖一遍；卖鱼函数内部读卖前/卖后都市活力，
+                    # 体力为 0 即中断（用户要求）。
+                    result = self._submit_catch()
+                    pre = result.get("stamina_pre")
+                    post = result.get("stamina_post")
+                    self.log_info(f"都市活力: 卖前={pre} 卖后={post}")
+                    if post == 0 or pre == 0:
+                        stop_reason = "都市活力已耗尽(0)，停止任务"
+                        self.log_warning(stop_reason)
+                        self.stop_rounds(reason=stop_reason)
+                        break
                 self.add_success()
                 self.log_info(f"第 {self._round_state.index} 轮完成")
+
+                # 下一轮：回到钓鱼场景（卖鱼后在准备面板，点开始捕鱼）
+                if self.has_remaining_rounds() and not self._in_fishing_scene():
+                    if not self._enter_from_chair():
+                        self.log_warning("无法再次进入钓鱼场景，结束")
+                        break
         finally:
             self.finish_rounds()
         self.info_set("当前阶段", "任务结束")
         self.log_info(f"=== 完成 === 统计: {self._observe_stats}")
+        if stop_reason:
+            self.info_set("停止原因", stop_reason)
 
     # ------------------------------------------------------------------
     # 场景判定
@@ -218,182 +243,38 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
             self.sleep(0.3)
         return None
 
-    def _on_activity_detail(self):
-        """是否已在「渔获大作战」活动详情页（右半屏大标题）。"""
-        for box in (self.ocr() or []):
-            name = str(getattr(box, "name", ""))
-            bx = getattr(box, "x", 0) / 2560
-            if "渔获大作战" in name and bx > 0.6:
-                return True
-        return False
+    def _enter_from_chair(self):
+        """从钓鱼椅子进入：F -> 捕鱼准备面板 -> 开始捕鱼。
 
-    def _enter_from_detail(self):
-        """从活动详情页 -> 前往 -> 地图追踪 -> 钓鱼场景。"""
-        p = PROFILE
-        anchors = p.get("anchors", {})
-        go = anchors.get("activity_go", [0.876, 0.951])
-        # 点「前往」，直到离开详情页（出现地图或直接进场景）
-        for attempt in range(5):
-            self.operate_click(go[0], go[1], interval=1.5, name="活动前往",
-                               restore_cursor=False)
-            self.sleep(1.2)
-            if self._in_fishing_scene() or self._ocr_has("追踪", timeout=1):
-                break
-        # 地图页 -> 追踪
-        deadline = time.time() + p.get("enter_timeout", 110)
-        tracked = False
-        while time.time() < deadline:
-            if self._in_fishing_scene():
-                self.log_info("已进入钓鱼场景")
-                return True
-            if not tracked:
-                box = self._ocr_has("追踪", timeout=1)
-                if box:
-                    try:
-                        cx, cy = box.center()
-                        self.click(cx, cy, name="地图追踪捕鱼点")
-                        self.log_info(f"点击地图追踪 @({cx},{cy})")
-                        tracked = True
-                        self.sleep(0.6)
-                        self.send_key("esc", interval=0.5)  # 关地图开始寻路
-                        # 追踪只是设导航点，需要实际跑过去：分段长按 W 前进，
-                        # 每段后检查是否已进入钓鱼场景。
-                        for _seg in range(12):
-                            if self._in_fishing_scene():
-                                break
-                            self.send_key_down("w")
-                            self.sleep(2.0)
-                            self.send_key_up("w")
-                            self.sleep(0.2)
-                    except Exception as exc:  # noqa: BLE001
-                        self.log_warning(f"追踪点击失败: {exc}")
-            self.sleep(1.0)
-        return False
-
-    def _enter_from_activity(self):
-        """从活动面板进入。返回是否成功进入钓鱼场景。
-
-        活动面板入口（实机验证）：F5 打开手机菜单 -> 点「活动」图标
-        （或 F4 快捷键直开）。F1 打开的是探索指南，不是活动面板。
+        起点要求（用户指定）：站在钓鱼椅子旁（出现 F 捕鱼提示），
+        或已停在「捕鱼准备」面板。活动页点击后仍需手动跑过来，
+        官方没有直达传送，所以脚本不再从活动页进入。
         """
         p = PROFILE
+        # 已在准备面板 -> 直接点开始捕鱼
+        # 还在大世界椅子旁 -> 先按 F 打开准备面板
         anchors = p.get("anchors", {})
-        opened = False
-        # 若活动面板已打开（左上角「活动」标签 + 左侧列表），直接用，
-        # 不再按 F5（它是 toggle，会把面板关掉）。
-        if self._ocr_has("限时", timeout=1) and self._ocr_has("活动", timeout=1):
-            opened = True
-            self.log_info("活动面板已打开，直接定位条目")
-        for attempt in range(3) if not opened else range(0):
-            # F5 是 toggle：若手机菜单已开，先按 ESC 干净地收掉再开，
-            # 避免误把菜单关掉（2026-12-01 实测踩坑）。
-            self.send_key("esc", interval=0.5)
-            self.sleep(0.4)
-            self.send_key(p.get("activity_hotkey", "f5"), interval=1)
-            self.sleep(1.2)
-            box = self._ocr_has("活动", timeout=3)
-            if box:
-                # 手机菜单网格里的「活动」图标（第2行第2个）；OCR box 可能
-                # 命中标题，故用固定坐标，OCR 仅用于确认菜单已开。
-                icon = anchors.get("phone_activity", [0.875, 0.46])
-                self.operate_click(icon[0], icon[1], interval=1, name="手机活动图标")
-                opened = True
-                break
-            # F4 兜底
-            self.send_key("f4", interval=1)
-            self.sleep(1.2)
-            if self._ocr_has("活动", timeout=3):
-                opened = True
-                break
-            self.send_key("esc", interval=0.5)
-        if not opened:
-            self.log_warning("未能打开活动面板（F5/F4 均无效）")
-            return False
-
-        # 活动列表有加载动画，刚进入时 OCR 读不到条目；等界面稳定再找。
-        self.sleep(1.5)
-
-        # OCR 定位「渔获大作战」条目（在活动列表里稳定可读）。
-        # 注意：不主动滚动列表——列表项位置固定，滚动反而会打乱坐标。
-        item_box = self._ocr_has("渔获", timeout=4)
-        if self.config.get(self.CONF_DEBUG_LOG):
-            all_text = [str(getattr(x, "name", "")) for x in (self.ocr() or [])]
-            self.log_info(f"[调试] 活动列表 OCR: {all_text}")
-        if item_box:
-            try:
-                cx, cy = item_box.center()
-                self.operate_click(
-                    cx / 2560, cy / 1440, interval=1, name="活动项:渔获大作战",
-                    restore_cursor=False,
-                )
-                self.log_info(f"点击渔获大作战条目 @({cx},{cy})")
-            except Exception as exc:  # noqa: BLE001
-                self.log_warning(f"OCR 条目点击失败 {exc}，改固定坐标")
-                item = anchors.get("activity_item", [0.086, 0.82])
-                self.operate_click(item[0], item[1], interval=1, name="活动项:渔获大作战")
-        else:
-            self.log_warning("OCR 未找到渔获大作战，用固定坐标")
-            item = anchors.get("activity_item", [0.086, 0.82])
-            self.operate_click(item[0], item[1], interval=1, name="活动项:渔获大作战")
-        self.sleep(1.0)
-
-        # 等待详情页切换：左侧列表项消失 + 右半屏出现大标题「渔获大作战」。
-        # 注意：列表页左半屏也有这行字，必须用 x>0.6 区分，否则会误判。
-        in_detail = False
-        for _ in range(8):
-            self.sleep(0.6)
-            boxes = self.ocr() or []
-            for box in boxes:
-                name = str(getattr(box, "name", ""))
-                bx = getattr(box, "x", 0) / 2560
-                if "渔获大作战" in name and bx > 0.6:
-                    in_detail = True
-                    break
-            if in_detail:
-                break
-        self.log_info(f"详情页判定: {in_detail}")
-
-        # 点右下「前往」。注意：详情页入口在底部大按钮，用固定归一化坐标
-        # 最稳（OCR box 点击曾只 hover 未触发）。多试几次并等待。
-        go = anchors.get("activity_go", [0.876, 0.951])
-        for attempt in range(3):
-            self.operate_click(go[0], go[1], interval=2, name="活动前往", restore_cursor=False)
-            self.log_info(f"点击前往 第{attempt+1}次")
+        start = anchors.get("start_fishing", [0.875, 0.880])
+        for attempt in range(5):
+            if self._in_fishing_scene():
+                self.log_info("已在钓鱼场景")
+                return True
+            # 面板有开门动画，先等它稳定再判断，避免 OCR 没读到就按 F
+            # 把刚打开的面板又关掉（来回震荡，2026-12-02 修复）。
+            self.sleep(1.2 if attempt == 0 else 0.6)
+            if self._ocr_has("开始捕鱼", timeout=2):
+                # 固定坐标更稳：OCR box 中心偏按钮左上边缘，曾只 hover
+                self.log_info(f"准备面板已开，点击开始捕鱼 @归一化{start}")
+                self.operate_click(start[0], start[1], interval=1,
+                                   name="开始捕鱼", restore_cursor=False)
+                self.sleep(2.0)
+                if self._in_fishing_scene():
+                    self.log_info("已进入钓鱼场景")
+                    return True
+                continue
+            # 不在准备面板：按 F 尝试打开（需站在椅子旁）
+            self.send_key("f", interval=1)
             self.sleep(1.5)
-            if self._in_fishing_scene():
-                self.log_info("已进入钓鱼场景")
-                return True
-        self.log_info("已点击前往，等待传送与跑图...")
-        # 等待进入钓鱼场景（传送+跑图最长约 75s）。
-        # 中途会经过地图页：「纳库佩达公园捕鱼点」+ 追踪/渔获市场按钮，
-        # 需要点「追踪」触发自动寻路到钓位。
-        deadline = time.time() + p.get("enter_timeout", 110)
-        tracked = False
-        while time.time() < deadline:
-            if self._in_fishing_scene():
-                self.log_info("已进入钓鱼场景")
-                return True
-            if not tracked:
-                track_box = self._ocr_has("追踪", timeout=1)
-                if track_box:
-                    try:
-                        cx, cy = track_box.center()
-                        self.operate_click(
-                            cx / 2560, cy / 1440, interval=1,
-                            name="地图追踪捕鱼点", restore_cursor=False,
-                        )
-                        self.log_info(f"点击地图追踪 @({cx},{cy})，等待自动寻路")
-                        tracked = True
-                        # 追踪激活后按钮变「取消追踪」；关闭地图让角色开始寻路。
-                        self.sleep(0.6)
-                        self.send_key("esc", interval=0.5)
-                        self.sleep(0.5)
-                        # 详情面板若还开着，再关一层
-                        if self._ocr_has("取消追踪", timeout=1):
-                            self.send_key("esc", interval=0.5)
-                    except Exception as exc:  # noqa: BLE001
-                        self.log_warning(f"追踪点击失败: {exc}")
-            self.sleep(1.0)
         return False
 
     # ------------------------------------------------------------------
@@ -409,10 +290,18 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
         last_count = 0
         stall_since = time.time()
 
+        miss = 0
         while time.time() < deadline:
             if not self._in_fishing_scene():
-                self.log_info("已离开钓鱼场景，本轮结束")
-                break
+                # 防抖：OCR 单帧抖动很常见（光效遮挡「捕获数」），
+                # 连续 3 次读不到才判定本轮真正结束（弹「获得」结算）。
+                miss += 1
+                if miss >= 3:
+                    self.log_info("已离开钓鱼场景，本轮结束")
+                    break
+                self.sleep(0.15)
+                continue
+            miss = 0
 
             frame = self.frame
             fish = detect_highlight_fish(frame, p) if frame is not None else []
@@ -445,100 +334,220 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
             if fish and not observe:
                 now = time.time()
                 if now - self._last_fire >= fire_interval:
+                    # 基于真实 CD 的就绪调度（Q2/W5/E10），不盲轮切
+                    weapon, wait = self._pick_ready_weapon(now)
+                    if weapon is None:
+                        stats["waits"] = stats.get("waits", 0) + 1
+                        # 睡到最近就绪的技能（不超过 0.5s，保持响应）
+                        self.sleep(min(max(wait, 0.05), 0.5))
+                        continue
                     # 选择得分最高的鱼（离得近/高亮强）
                     x, y, ww, hh, score = fish[0]
                     cx, cy = int(x + ww / 2), int(y + hh / 2)
-                    self._switch_weapon()
+                    # 1) 切换到该渔具（已是当前则跳过；切换后等粉环生效）
+                    self._equip_weapon(weapon)
+                    # 2) 左键发射（Q/W/E 只管切换，这一下才是真正的攻击）
                     self.operate_click(
                         cx / frame.shape[1], cy / frame.shape[0],
-                        name="发射捕鱼", restore_cursor=False,
+                        name=f"发射捕鱼({weapon.upper()})", restore_cursor=False,
                     )
                     self._last_fire = now
+                    # 3) CD 从发射时刻起算
+                    self._mark_fired(weapon, now)
                     stats["fires"] += 1
+                    stats[f"fire_{weapon}"] = stats.get(f"fire_{weapon}", 0) + 1
             self.sleep(0.08)
 
-    def _switch_weapon(self):
-        mode = self.config.get(self.CONF_WEAPON_MODE, self.WEAPON_AUTO)
-        if mode == self.WEAPON_AUTO:
-            keys = ["q", "w", "e"]
-            key = keys[self._weapon_idx % 3]
-            self._weapon_idx += 1
-        elif mode == self.WEAPON_Q:
-            key = "q"
-        elif mode == self.WEAPON_W:
-            key = "w"
+    # 技能冷却（秒）：Q=2s、W=5s、E=10s（钓鱼场景左下角 Q/W/E）。
+    SKILL_CD = {"q": 2.0, "w": 5.0, "e": 10.0}
+    SKILL_CD_MARGIN = 0.2   # 反应余量，避免卡 CD 边界空按
+
+    def _pick_ready_weapon(self, now):
+        """挑一个可发射的渔具，返回 (键名, 需等待秒数)。
+
+        机制（2026-12-02 用户确认）：
+          * Q/W/E 是「切换渔具」键，左键才是发射；
+          * 每个渔具发射后各自进入 CD：Q2s / W5s / E10s；
+          * 优先复用当前渔具（省切换延时），当前在冷却就换就绪的；
+          * 全冷却时返回 (None, 最近就绪等待秒数)，主循环睡到那时。
+        """
+        mode = str(self.config.get(self.CONF_WEAPON_MODE, self.WEAPON_AUTO))
+        if mode.startswith("自动"):
+            # 兼容旧存档里的「自动轮换 QWE」等历史文案
+            allowed = {"q", "w", "e"}
         else:
-            key = "e"
-        self.send_key(key, interval=0.25)
+            key = {self.WEAPON_Q: "q", self.WEAPON_W: "w",
+                   self.WEAPON_E: "e"}.get(mode)
+            allowed = {key} if key else {"q", "w", "e"}
+
+        # 纯 CD 计时：用户实测 Q2/W5/E10 是硬数据。调度逻辑抽到
+        # choose_weapon 便于单测；传入 current 以优先复用当前渔具。
+        return choose_weapon(
+            now, self._skill_ready_at, allowed, self.SKILL_CD,
+            current=getattr(self, "_current_weapon", None),
+        )
+
+    def _equip_weapon(self, key):
+        """切换到指定渔具（Q/W/E 是切换键，粉环标记当前渔具）。
+
+        ⚠ 2026-12-02 关键修复：Q/W/E 不是「直接发射」，而是「切换渔具」，
+        左键才是发射。原实现按完键立刻点左键，切换动画还没生效，点击被
+        吞掉——表现就是「W/E 完全没按出来」。这里切换后等 SWITCH_DELAY
+        让粉环真正移过去，再返回给主循环点击发射。
+        """
+        if not key:
+            return
+        if getattr(self, "_current_weapon", None) == key:
+            return  # 已经是当前渔具，无需切换
+        self.send_key(key, interval=0.2)
+        self._current_weapon = key
+        # 等切换动画/粉环生效，否则随后的左键会打在切换动作上
+        self.sleep(0.15)
+
+    def _mark_fired(self, key, fired_at):
+        """发射后记录该渔具的冷却（CD 从「发射」起算，不是切换）。"""
+        if not hasattr(self, "_skill_ready_at"):
+            self._skill_ready_at = {"q": 0.0, "w": 0.0, "e": 0.0}
+        self._skill_ready_at[key] = fired_at + self.SKILL_CD[key] + self.SKILL_CD_MARGIN
 
     def _read_catch_count(self):
-        p = PROFILE
-        zones = p.get("ocr_zones", {})
-        zone = zones.get("catch_count")
-        if not zone:
-            return None
+        """读右下角捕获数（形如「12 条」）。
+
+        实测小区域 OCR 读不到（字太小）；全屏 OCR 能稳定出「N条 捕获数」。
+        这里全屏找右下角（x>0.70, y>0.70）带「条」的 box 取数字，失败再
+        退回配置的小区域。
+        """
         try:
-            result = self.ocr(*zone, name="catch_count")
-            text = " ".join(str(getattr(x, "name", x)) for x in (result or []))
-            digits = "".join(c for c in text if c.isdigit())
-            return int(digits) if digits else None
+            boxes = self.ocr() or []
+        except Exception:  # noqa: BLE001
+            boxes = []
+        for b in boxes:
+            name = str(getattr(b, "name", ""))
+            bx = getattr(b, "x", 0) / 2560.0
+            by = getattr(b, "y", 0) / 1439.0
+            if bx < 0.70 or by < 0.70:
+                continue
+            m = re.search(r"(\d+)\s*条", name)
+            if m:
+                return int(m.group(1))
+        # 退回固定小区域
+        zone = PROFILE.get("ocr_zones", {}).get("catch_count")
+        if zone:
+            try:
+                text = " ".join(
+                    str(getattr(x, "name", x))
+                    for x in (self.ocr(*zone, name="catch_count") or [])
+                )
+                digits = "".join(c for c in text if c.isdigit())
+                return int(digits) if digits else None
+            except Exception:  # noqa: BLE001
+                return None
+        return None
+
+    def _read_stamina(self):
+        """读右上角「都市活力」（形如 0/700），返回当前值 int 或 None。
+
+        ⚠ 关键：不能全屏直接匹配 `\\d+/\\d+`——渔获市场里有「收购(2/2)」，
+        会先命中并返回 2，把体力误判成 2。必须加位置过滤：只认右上角
+        （x>0.70 且 y<0.13）的斜杠数字。返回 None = 没读到，不等于 0。
+        """
+        try:
+            boxes = self.ocr() or []
         except Exception:  # noqa: BLE001
             return None
+        # 1) 右上角的斜杠数字（最可靠）
+        for b in boxes:
+            name = str(getattr(b, "name", ""))
+            bx = getattr(b, "x", 0) / 2560.0
+            by = getattr(b, "y", 0) / 1439.0
+            if bx < 0.70 or by > 0.13:
+                continue
+            m = re.search(r"(\d+)\s*/\s*(\d+)", name)
+            if m:
+                try:
+                    return int(m.group(1))
+                except (TypeError, ValueError):
+                    continue
+        # 2) 退化：全屏找「数字/上限」，上限是三位数（体力上限 700）
+        text = " ".join(str(getattr(b, "name", "")) for b in boxes)
+        for m in re.finditer(r"(\d+)\s*/\s*(\d{3})", text):
+            try:
+                return int(m.group(1))
+            except (TypeError, ValueError):
+                continue
+        return None
 
     # ------------------------------------------------------------------
     # 渔获市场提交
     # ------------------------------------------------------------------
     def _submit_catch(self):
-        """关闭「获得」结算 -> 捕鱼准备面板 -> 左下市场图标 -> 快捷提交。
+        """结算弹窗 -> 准备面板左下图标 -> 【归流鱼舱】-> 一键出售 -> 确认。
 
-        2026-12-02 实机验证：
-          * 按 E 打不开渔获市场（E 是钓鱼场景里的渔具键）；
-          * 正确入口是「捕鱼准备」面板左下角的购物篷车图标
-            (1735,1260)@2560x1439 -> (0.678,0.876)；
-          * 快捷提交按钮 (2053,1290) -> (0.802,0.897)，点击后弹
-            「出售成功 / 收入详情」，提交确实生效。
+        2026-12-02 实机 OCR 标定（2560x1439）：
+          * 界面标题是「归流鱼舱」(344,325)，不是「渔获市场」；
+          * 「一键出售」(1430,1288) 会弹确认框，需再点「确认」(1320,800)；
+          * 单条「出售」(2100,1278) 是另一颗按钮，别点错；
+          * 右上角「0/700」是该周都市活力，卖出会消耗额度。
         """
         p = PROFILE
         anchors = p.get("anchors", {})
         blank = anchors.get("dialog_blank", [0.5, 0.85])
-        self.log_info("开始渔获提交流程...")
+        self.log_info("开始卖鱼流程（归流鱼舱）...")
 
-        # 1) 关闭「获得」弹窗（点底部「点击空白区域关闭」）
-        if self._ocr_has("点击空白区域关闭", timeout=2) or self._ocr_has("获得", timeout=1):
-            self.operate_click(blank[0], blank[1], interval=1, name="关闭获得弹窗")
-            self.sleep(1.0)
-            self.log_info("已关闭获得弹窗")
+        # 1) 关闭「获得」结算弹窗（点底部空白，无弹窗时无害）
+        self.operate_click(blank[0], blank[1], interval=1, name="关闭获得弹窗")
+        self.sleep(1.0)
 
-        # 2) 此时应在「捕鱼准备」面板；点左下市场图标打开渔获市场
+        # 2) 准备面板 -> 打开归流鱼舱
         icon = anchors.get("market_icon", [0.678, 0.876])
         opened = False
         for attempt in range(3):
-            self.operate_click(icon[0], icon[1], interval=1, name="渔获市场图标",
+            self.operate_click(icon[0], icon[1], interval=1, name="归流鱼舱图标",
                                restore_cursor=False)
             self.sleep(1.2)
-            if self._ocr_has("渔获市场", timeout=2):
+            if self._ocr_has("归流鱼舱", timeout=2):
                 opened = True
-                self.log_info(f"渔获市场已打开（第{attempt+1}次）")
+                self.log_info(f"归流鱼舱已打开（第{attempt+1}次）")
                 break
         if not opened:
-            self.log_warning("未能打开渔获市场，跳过提交")
-            return False
+            self.log_warning("未能打开归流鱼舱，跳过卖出")
+            return {"success": False, "stamina_pre": None, "stamina_post": None}
 
-        # 3) 快捷提交
-        submit = anchors.get("quick_submit", [0.802, 0.897])
-        self.operate_click(submit[0], submit[1], interval=2, name="快捷提交",
+        # 3) 卖前都市活力（右上角 0/700）
+        stamina_pre = self._read_stamina()
+        self.log_info(f"卖前都市活力: {stamina_pre}")
+
+        # 4) 一键出售 -> 确认框 -> 确认
+        sell = anchors.get("one_click_sell", [0.559, 0.895])
+        self.operate_click(sell[0], sell[1], interval=1.5, name="一键出售",
+                           restore_cursor=False)
+        self.sleep(1.0)
+        # 确认框：标题「一键出售」+「确认」按钮
+        confirm = anchors.get("sell_confirm", [0.516, 0.556])
+        self.operate_click(confirm[0], confirm[1], interval=2, name="确认出售",
                            restore_cursor=False)
         self.sleep(1.5)
         success = self._ocr_has("出售成功", timeout=3)
         if success:
-            self.log_info("出售成功，渔获已提交")
+            self.log_info("出售成功，归流鱼舱已清空")
         else:
-            self.log_warning("未见「出售成功」提示，请人工确认")
+            self.log_warning("未见「出售成功」提示，请人工确认是否已卖出")
 
-        # 4) 关闭结果弹窗
-        self.operate_click(blank[0], blank[1], interval=1, name="关闭提交结果")
-        self.log_info("渔获提交流程结束")
-        return bool(success)
+        # 5) 卖后都市活力
+        stamina_post = self._read_stamina()
+        self.log_info(f"卖后都市活力: {stamina_post}")
+
+        # 6) 关闭结果弹窗 + 退出鱼舱，回到准备面板
+        self.operate_click(blank[0], blank[1], interval=1, name="关闭结果")
+        self.sleep(0.8)
+        for _ in range(2):
+            if not self._ocr_has("归流鱼舱", timeout=1):
+                break
+            self.send_key("esc", interval=0.5)
+            self.sleep(0.6)
+        self.log_info("卖鱼流程结束")
+        return {"success": bool(success), "stamina_pre": stamina_pre,
+                "stamina_post": stamina_post}
 
 
 # ---------------------------------------------------------------------------
