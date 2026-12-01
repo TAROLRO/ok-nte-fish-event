@@ -22,9 +22,9 @@
     "list_y": 0.55,
     "activity_item": [0.086, 0.82],
     "activity_go": [0.876, 0.951],
-    "dialog_blank": [0.5, 0.08],
-    "market_icon": [0.057, 0.274],
-    "quick_submit": [0.796, 0.893]
+    "dialog_blank": [0.5, 0.85],
+    "market_icon": [0.678, 0.876],
+    "quick_submit": [0.802, 0.897]
   },
   "fish_detection": {
     "roi_y0": 0.10,

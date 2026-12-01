@@ -181,6 +181,11 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
 
                 if self.config.get(self.CONF_AUTO_SUBMIT) and not observe:
                     self._submit_catch()
+                # 关键：必须 add_success() 结束当前轮，否则 has_active_round
+                # 永远为 True，begin_round 每轮都返回 True 导致死循环
+                # （2026-12-02 实测踩坑）。
+                self.add_success()
+                self.log_info(f"第 {self._round_state.index} 轮完成")
         finally:
             self.finish_rounds()
         self.info_set("当前阶段", "任务结束")
@@ -484,28 +489,56 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
     # 渔获市场提交
     # ------------------------------------------------------------------
     def _submit_catch(self):
+        """关闭「获得」结算 -> 捕鱼准备面板 -> 左下市场图标 -> 快捷提交。
+
+        2026-12-02 实机验证：
+          * 按 E 打不开渔获市场（E 是钓鱼场景里的渔具键）；
+          * 正确入口是「捕鱼准备」面板左下角的购物篷车图标
+            (1735,1260)@2560x1439 -> (0.678,0.876)；
+          * 快捷提交按钮 (2053,1290) -> (0.802,0.897)，点击后弹
+            「出售成功 / 收入详情」，提交确实生效。
+        """
         p = PROFILE
         anchors = p.get("anchors", {})
-        self.log_info("打开渔获市场...")
-        # 结算弹窗：点击空白区域关闭
-        blank = anchors.get("dialog_blank", [0.5, 0.08])
-        self.operate_click(blank[0], blank[1], interval=1, name="关闭获得弹窗")
-        self.sleep(0.8)
-        # 打开市场（通常按 E/点击左侧图标）
-        market_key = p.get("market_hotkey", "e")
-        self.send_key(market_key, interval=1)
-        self.sleep(1.0)
-        if not self._ocr_has("渔获市场", timeout=6):
-            # 备用：点左侧市场图标
-            icon = anchors.get("market_icon", [0.065, 0.31])
-            self.operate_click(icon[0], icon[1], interval=1, name="渔获市场图标")
+        blank = anchors.get("dialog_blank", [0.5, 0.85])
+        self.log_info("开始渔获提交流程...")
+
+        # 1) 关闭「获得」弹窗（点底部「点击空白区域关闭」）
+        if self._ocr_has("点击空白区域关闭", timeout=2) or self._ocr_has("获得", timeout=1):
+            self.operate_click(blank[0], blank[1], interval=1, name="关闭获得弹窗")
             self.sleep(1.0)
-        submit = anchors.get("quick_submit", [0.796, 0.893])
-        self.operate_click(submit[0], submit[1], interval=2, name="快捷提交")
+            self.log_info("已关闭获得弹窗")
+
+        # 2) 此时应在「捕鱼准备」面板；点左下市场图标打开渔获市场
+        icon = anchors.get("market_icon", [0.678, 0.876])
+        opened = False
+        for attempt in range(3):
+            self.operate_click(icon[0], icon[1], interval=1, name="渔获市场图标",
+                               restore_cursor=False)
+            self.sleep(1.2)
+            if self._ocr_has("渔获市场", timeout=2):
+                opened = True
+                self.log_info(f"渔获市场已打开（第{attempt+1}次）")
+                break
+        if not opened:
+            self.log_warning("未能打开渔获市场，跳过提交")
+            return False
+
+        # 3) 快捷提交
+        submit = anchors.get("quick_submit", [0.802, 0.897])
+        self.operate_click(submit[0], submit[1], interval=2, name="快捷提交",
+                           restore_cursor=False)
         self.sleep(1.5)
-        # 提交结果弹窗关闭
+        success = self._ocr_has("出售成功", timeout=3)
+        if success:
+            self.log_info("出售成功，渔获已提交")
+        else:
+            self.log_warning("未见「出售成功」提示，请人工确认")
+
+        # 4) 关闭结果弹窗
         self.operate_click(blank[0], blank[1], interval=1, name="关闭提交结果")
-        self.log_info("渔获提交完成")
+        self.log_info("渔获提交流程结束")
+        return bool(success)
 
 
 # ---------------------------------------------------------------------------
