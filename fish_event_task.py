@@ -49,6 +49,7 @@ import fish_vision as _fish_vision
 _fish_vision = importlib.reload(_fish_vision)
 detect_highlight_fish = _fish_vision.detect_highlight_fish
 detect_ready_skills = _fish_vision.detect_ready_skills
+detect_current_weapon = _fish_vision.detect_current_weapon
 choose_weapon = _fish_vision.choose_weapon
 
 logger = Logger.get_logger(__name__)
@@ -351,16 +352,32 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
                     # 选择得分最高的鱼（离得近/高亮强）
                     x, y, ww, hh, score = fish[0]
                     cx, cy = int(x + ww / 2), int(y + hh / 2)
-                    # 1) 切换到该渔具（已是当前则跳过；切换后等粉环生效）
-                    self._equip_weapon(weapon)
-                    # 2) 左键发射（Q/W/E 只管切换，这一下才是真正的攻击）
+                    # 1) 切换到该渔具，并**确认粉环真的移过去**。
+                    #    v1.1.4：切换未确认到位时不发射——盲点左键只会被
+                    #    切换动画吞掉，白白浪费一次 CD 窗口（v1.1.3 空放率
+                    #    Q 46~58% / W 64~73% / E 67%）。
+                    if not self._equip_weapon(weapon):
+                        stats["switch_miss"] = stats.get("switch_miss", 0) + 1
+                        continue
+                    # 2) 切换确认后再取一次帧：鱼可能已经游走，重新检测取最新位置
+                    frame2 = self.frame
+                    if frame2 is not None:
+                        fish2 = detect_highlight_fish(frame2, p)
+                        if fish2:
+                            x, y, ww, hh, score = fish2[0]
+                            cx, cy = int(x + ww / 2), int(y + hh / 2)
+                    # 3) 左键发射（Q/W/E 只管切换，这一下才是真正的攻击）
                     self.operate_click(
                         cx / frame.shape[1], cy / frame.shape[0],
                         name=f"发射捕鱼({weapon.upper()})", restore_cursor=False,
                     )
-                    self._last_fire = now
-                    # 3) CD 从发射时刻起算
-                    self._mark_fired(weapon, now)
+                    # 4) CD 必须从**点击完成时刻**起算，不能用切换前的 now。
+                    #    v1.1.3 用 now，导致记录的 CD 起点比真实发射早约 0.3s，
+                    #    日志实测 Q 两次点击间隔最短仅 1.938s < 真实 CD 2.0s，
+                    #    这一发必然点在冷却里空放。
+                    fired_at = time.time()
+                    self._last_fire = fired_at
+                    self._mark_fired(weapon, fired_at)
                     stats["fires"] += 1
                     stats[f"fire_{weapon}"] = stats.get(f"fire_{weapon}", 0) + 1
             self.sleep(0.08)
@@ -396,25 +413,80 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
 
     # 切换渔具后到左键发射的间隔（秒）。W（渔网）前摇更长，容易没放出来，
     # 单独给更长的时间（2026-12-02 用户实机反馈调整）。
+    # v1.1.4：这些值只作为「粉环确认失败时的兜底等待」，正常路径由
+    # _equip_weapon 轮询粉环到位后立即发射，不再盲等固定时长。
     SWITCH_DELAY = {"q": 0.26, "w": 0.38, "e": 0.28}
 
+    # 粉环确认：切换后轮询技能盘，确认粉环真的移到目标渔具再点左键。
+    # 实测粉环命中时环带粉色占比 64~93%，非当前渔具 0%，542 帧 0 次多键命中。
+    SWITCH_CONFIRM_TIMEOUT = 0.9   # 最长等待粉环到位的秒数
+    SWITCH_CONFIRM_POLL = 0.05     # 轮询间隔
+    SWITCH_MIN_SETTLE = 0.12       # 切换键按下后的最短稳定时间，早于此粉环还没开始动
+
     def _equip_weapon(self, key):
-        """切换到指定渔具（Q/W/E 是切换键，粉环标记当前渔具）。
+        """切换到指定渔具，并**确认粉环真的移过去**后才返回。
 
         ⚠ Q/W/E 不是「直接发射」，而是「切换渔具」，左键才是发射。
-        切换后必须等粉环真正移过去再点左键，否则点击会被切换动作吞掉。
-        用户实机反馈 W 偶尔放不出来，所以 W 的等待时间给得更长。
+        v1.1.3 及之前只按固定时长盲等（Q0.26/W0.38/E0.28s），
+        2026-12-08 三轮实跑日志显示空放率高达 Q 46~58% / W 64~73% / E 67%：
+        切换动画没完成就点了左键，点击被切换动作吞掉，表现为「Q/E 没放出来」。
+
+        v1.1.4 改为：按键 -> 最短稳定时间 -> 轮询粉环位置，
+        确认目标渔具已带粉环才返回 True；超时仍未到位则返回 False，
+        由调用方决定是否仍要发射（避免无限等待卡死）。
+
+        另：v1.1.3 用 `send_key(key, interval=0.2)`，而 ok-script 的 interval
+        是**共享的频率限制**（task.check_interval 与 click 共用 last_click_time），
+        间隔内会**静默丢弃按键并返回 False**。现改用 action_name 走
+        BaseNTETask 自己的按动作名限频，并检查返回值。
         """
         if not key:
-            return
+            return False
         if getattr(self, "_current_weapon", None) == key:
-            return  # 已经是当前渔具，无需切换
-        self.send_key(key, interval=0.2)
+            return True  # 已经是当前渔具，无需切换
+
+        # 用 action_name 限频（按动作名独立计时），避免与 click 共享
+        # last_click_time 导致按键被静默丢弃。
+        sent = self.send_key(key, action_name="fish_switch_weapon", interval=0.1)
+        if not sent:
+            self.log_warning(f"切换键 {key.upper()} 未发出（限频），本轮跳过发射")
+            return False
         self._current_weapon = key
-        self.sleep(self.SWITCH_DELAY.get(key, 0.28))
+
+        # 切换动画需要时间：先给一个最短稳定期，再轮询粉环。
+        self.sleep(self.SWITCH_MIN_SETTLE)
+        deadline = time.time() + self.SWITCH_CONFIRM_TIMEOUT
+        while time.time() < deadline:
+            frame = self.frame
+            if frame is not None:
+                cur, _scores = detect_current_weapon(frame)
+                if cur == key:
+                    return True
+                if cur is not None and cur != key:
+                    # 粉环明确停在别的渔具上：切换还没生效，继续等
+                    pass
+            self.sleep(self.SWITCH_CONFIRM_POLL)
+
+        # 超时：粉环没到位。不重按（无法确认当前渔具，重复按键可能切到别处），
+        # 而是清空「当前渔具」缓存，让下一轮循环重新走完整切换流程。
+        # 返回 False 让调用方跳过本次发射——盲点左键只会被切换动画吞掉。
+        self.log_warning(
+            f"粉环未确认移到 {key.upper()}（超时 {self.SWITCH_CONFIRM_TIMEOUT}s），"
+            f"本次不发射，下一轮重试"
+        )
+        self._current_weapon = None
+        return False
 
     def _mark_fired(self, key, fired_at):
-        """发射后记录该渔具的冷却（CD 从「发射」起算，不是切换）。"""
+        """发射后记录该渔具的冷却（CD 从「发射」起算，不是切换）。
+
+        ⚠ v1.1.4 修正：调用方必须传**左键点击完成时刻**，
+        不能传「决定发射的时刻」。v1.1.3 传的是切换前的 now，
+        而实际点击发生在切换等待（0.26~0.38s）之后，导致记录的
+        CD 起点比真实发射早约 0.3s —— 日志实测 Q 的两次点击间隔
+        最短仅 1.938s，**低于 Q 的真实 CD 2.0s**，
+        意味着这一发点在冷却中，必然空放。
+        """
         if not hasattr(self, "_skill_ready_at"):
             self._skill_ready_at = {"q": 0.0, "w": 0.0, "e": 0.0}
         self._skill_ready_at[key] = fired_at + self.SKILL_CD[key] + self.SKILL_CD_MARGIN
@@ -633,11 +705,11 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
                                    restore_cursor=False)
                 self.sleep(1.0)
 
-        # 5) 卖后都市活力
-        stamina_post = self._read_stamina()
-        self.log_info(f"卖后都市活力: {stamina_post}")
-
-        # 6) 关闭结果弹窗 + 退出鱼舱，回到准备面板
+        # 5) 关闭结果弹窗 -> 退出鱼舱 -> **再**读卖后都市活力
+        #    v1.1.4 修正：v1.1.3 在「出售成功」弹窗还开着时就读右上角 N/700，
+        #    弹窗遮挡导致常读到 None，偶尔误读（623 读成 23），使 do_run 里
+        #    「体力为 0 即中断」这条安全约束实际从未真正触发过。
+        #    现在严格按「点确认 -> 等出售成功 -> 关弹窗 -> 退鱼舱 -> 读体力」顺序。
         self.operate_click(blank[0], blank[1], interval=1, name="关闭结果")
         self.sleep(0.8)
         for _ in range(2):
@@ -645,6 +717,15 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
                 break
             self.send_key("esc", interval=0.5)
             self.sleep(0.6)
+
+        # 6) 卖后都市活力（此时弹窗已关、鱼舱已退，右上角无遮挡）
+        stamina_post = self._read_stamina()
+        self.log_info(f"卖后都市活力: {stamina_post}")
+        if stamina_post is None:
+            self.log_warning(
+                "卖后都市活力未读到（弹窗已关闭后仍为 None），"
+                "「耗尽即中断」本轮无法判定，请人工确认额度"
+            )
         self.log_info("卖鱼流程结束")
         return {"success": bool(success), "stamina_pre": stamina_pre,
                 "stamina_post": stamina_post}

@@ -5,3 +5,4 @@ assets/
 dist/
 *.log
 .DS_Store
+backups/

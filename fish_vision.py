@@ -20,6 +20,21 @@ DEFAULTS = {
 SKILL_CENTERS = {"q": (207, 1238), "w": (436, 1240), "e": (665, 1240)}
 SKILL_READY_WHITE = 12.0   # 纯白像素占比阈值(%)，实测就绪 20~34%，冷却 0~5%
 
+# --- 粉环（当前装备的渔具）检测 -------------------------------------------
+# 2026-12-08 离线标定（tools/probe_ring_calib.py，manual_run_01 帧）：
+#   粉环位于半径 85~94px 的环带上，环上粉色像素占比 93%，
+#   颜色 BGR ≈ (152, 100, 234)。
+# 判别力验证（tools/probe_ring_verify.py，542 帧）：
+#   检出 Q39/W23/E13 等分布，**多键同时命中 0 次**，
+#   模糊地带（10~30%）仅 2 帧（切换动画中间态）。
+# 因此粉环是「当前渔具」的可靠信号，可用于切换后确认。
+RING_R_MIN, RING_R_MAX = 85, 95
+RING_PINK_PCT = 30.0      # 环带粉色占比阈值(%)，实测命中 93%，留足余量
+RING_PINK_R_MIN = 180
+RING_PINK_B_MIN = 110
+RING_PINK_RG_MIN = 45
+RING_PINK_BG_MIN = 20
+
 # 技能冷却（秒）：Q=2s（鱼叉，主输出）、W=5s（渔网）、E=10s（大招）。
 SKILL_CD = {"q": 2.0, "w": 5.0, "e": 10.0}
 SKILL_ORDER = ("q", "w", "e")   # 按 CD 从短到长
@@ -75,6 +90,46 @@ def detect_ready_skills(frame_bgr, white_threshold=SKILL_READY_WHITE):
         if white_pct >= white_threshold:
             ready.append(key)
     return ready
+
+
+def detect_current_weapon(frame_bgr, threshold=RING_PINK_PCT):
+    """返回 (当前装备的渔具键 或 None, {键: 环带粉色占比%})。
+
+    判据：技能盘圆心外 85~95px 环带上的粉色像素占比。
+    实测命中时约 93%，非当前渔具为 0%，判别边界清晰（542 帧 0 次多键命中）。
+    返回 None = 没检测到粉环（非钓鱼场景 / 切换动画中间态 / 界面被遮挡）。
+    """
+    if frame_bgr is None:
+        return None, {}
+    h, w = frame_bgr.shape[:2]
+    sx, sy = w / 2560.0, h / 1439.0
+    scores = {}
+    for key, (cx, cy) in SKILL_CENTERS.items():
+        x, y = int(cx * sx), int(cy * sy)
+        pts = []
+        for r in range(RING_R_MIN, RING_R_MAX + 1):
+            for deg in range(0, 360, 4):
+                a = np.deg2rad(deg)
+                px = int(x + r * sx * np.cos(a))
+                py = int(y + r * sy * np.sin(a))
+                if 0 <= px < w and 0 <= py < h:
+                    pts.append(frame_bgr[py, px])
+        if not pts:
+            scores[key] = 0.0
+            continue
+        arr = np.array(pts, dtype=np.int16)
+        b, g, rr = arr[:, 0], arr[:, 1], arr[:, 2]
+        pink = (
+            (rr > RING_PINK_R_MIN)
+            & (b > RING_PINK_B_MIN)
+            & (rr - g > RING_PINK_RG_MIN)
+            & (b - g > RING_PINK_BG_MIN)
+        )
+        scores[key] = float(pink.mean()) * 100
+    best = max(scores, key=lambda k: scores[k])
+    if scores[best] >= threshold:
+        return best, scores
+    return None, scores
 
 
 def detect_highlight_fish(frame, config=None):
