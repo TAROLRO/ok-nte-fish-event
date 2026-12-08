@@ -1,19 +1,26 @@
 """渔获大作战 · 自动捕捞与提交 (ok-script 自定义任务).
 
-流程（依据 2026-12-01 手操录制逐帧还原，帧数据见录制目录 manual_run_01）：
+当前流程（v1.1.x，2026-12-02 实机校准）：
 
-  活动面板 -> 选中「渔获大作战」-> 前往 -> 传送/跑图到海边钓位
-    -> 循环：检测海面绿色高亮鱼 -> 瞄准左键发射 -> 按 Q/W/E 切换渔具
-    -> 一轮结束（顶部计数归零）-> 渔获结算弹窗 -> 渔获市场 -> 快捷提交
-    -> 关闭 -> 下一轮
+  起点：钓鱼椅子/准备面板 -> F -> 开始捕鱼
+    -> 循环：检测海面绿色高亮鱼 -> 按真实CD选就绪渔具(Q2s/W5s/E10s)
+             -> 切渔具 -> 左键发射
+    -> 一轮结束（弹「获得」结算）-> [可选]归流鱼舱切页 -> 一键出售 -> 确认
+    -> 读都市活力，为 0 则中断；否则下一轮
 
-关键机制（用户确认 + 录制验证）：
-  * Q/W/E 切换渔具模式，鼠标左键发射；技能冷却结束即可攻击；要快。
-  * 顶部数字 = 本轮剩余次数/时间；右下 = 累计捕获数。
-  * 可捕获目标 = 海面带鲜绿色高亮的鱼（12-40px），海浪是青白色，需排除。
-  * 渔获市场「快捷提交」按钮中心约 (2037, 1285) @2560x1439。
+关键机制（用户确认 + 录制帧验证）：
+  * Q/W/E 是「切换渔具」键，鼠标左键才是发射；切换动画需要时间，
+    按完键要等粉环移过去（Q0.26s/W0.38s/E0.28s）再点左键，否则点击被吞。
+  * 三个渔具各自独立冷却，切换本身不进 CD；调度只选就绪的，不全就绪就等。
+  * 场景判定只认右下角独占文字「捕获数」，且连续 3 次读不到才判一轮结束。
+  * 可捕获目标 = 海面带鲜绿色高亮的鱼（12-40px），海浪青白色需排除。
+  * 卖鱼界面是【归流鱼舱】(非「渔获市场」)，侧边栏第 2 项切页后一键出售。
+    ⚠ v1.1.2 修正：sidebar_cang 由 (0.053,0.334) 改为 (0.096,0.383)，
+    原值落在图标空隙里会静默点空，页面停在渔获市场导致卖鱼整段失效。
+  * 鱼舱为空时界面只有「暂未获得鱼」，**没有一键出售按钮**，此时安全放弃。
+  * 右上角「N/700」是当周都市活力，卖出会消耗，耗尽即中断；默认不自动卖。
 
-配置与坐标全部外置在 fish_event_profile.json。
+配置与坐标全部外置在 fish_event_profile.json，详见 README.md。
 
 两种启动路径：
   * MCP run_task(file_path)  -> 直接 run()
@@ -482,6 +489,40 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
     # ------------------------------------------------------------------
     # 渔获市场提交
     # ------------------------------------------------------------------
+    def _find_confirm_button(self):
+        """在确认框里用 OCR 定位「确认」按钮，返回**box 中心**归一化 (x, y) 或 None。
+
+        为什么不用固定坐标：鱼获很多时确认框可能变高，按钮 y 会下移。
+        实测 v1.1.2 之前写死的 (0.516, 0.556) 落在鱼的图标行，点空了。
+
+        ⚠ 关键：OCR box 的 x/y 是**左上角**，不是中心。2026-12-08 实测：
+          取消 box (957,913,83,53) -> 中心 (0.390, 0.653)
+          确认 box (1512,910,93,58) -> 中心 (0.6088, 0.6525)
+        用 box 中心点击实测成功（出现「出售成功」）；第二轮整轮实跑用 box 顶边
+        y=0.6345 点击则点空、确认框仍在。所以必须取中心。
+
+        只认弹窗中央区域（x 0.45-0.80、y 0.45-0.80）的「确认」，避免误抓。
+        """
+        try:
+            boxes = self.ocr() or []
+        except Exception:  # noqa: BLE001
+            return None
+        for b in boxes:
+            name = str(getattr(b, "name", "")).strip()
+            if name != "确认":
+                continue
+            bx = (getattr(b, "x", 0) or 0) / 2560.0
+            by = (getattr(b, "y", 0) or 0) / 1439.0
+            bw = (getattr(b, "width", 0) or 0) / 2560.0
+            bh = (getattr(b, "height", 0) or 0) / 1439.0
+            if not (0.45 <= bx <= 0.80 and 0.45 <= by <= 0.80):
+                continue
+            if bw and not (0.015 <= bw <= 0.12):
+                continue
+            # x/y 是左上角，取中心才点在按钮上
+            return (min(max(bx + bw / 2, 0.0), 1.0), min(max(by + bh / 2, 0.0), 1.0))
+        return None
+
     def _submit_catch(self):
         """结算弹窗 -> 准备面板左下图标 -> 【归流鱼舱】-> 一键出售 -> 确认。
 
@@ -490,6 +531,14 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
           * 「一键出售」(1430,1288) 会弹确认框，需再点「确认」(1320,800)；
           * 单条「出售」(2100,1278) 是另一颗按钮，别点错；
           * 右上角「0/700」是该周都市活力，卖出会消耗额度。
+
+        2026-12-08 实机修正（v1.1.2）：
+          * sidebar_cang 原 (0.053, 0.334) 落在 icon1 与 icon2 之间的空隙，
+            点击无效，页面仍停在「渔获市场」——**卖鱼链路会静默失败**。
+            实测四个图标 y 中心为 0.2752 / 0.3829 / 0.4899 / 0.5976，
+            已改为 icon2 中心 (0.096, 0.383)，实机确认可切到归流鱼舱。
+          * 鱼舱为空时界面显示「暂未获得鱼」且**没有一键出售按钮**，
+            此时必须直接放弃，不能盲点 sell_confirm（会点到无关区域）。
         """
         p = PROFILE
         anchors = p.get("anchors", {})
@@ -504,7 +553,7 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
         #    2026-12-02 用户反馈：只点「快捷卖鱼」能卖的鱼；必须先切到
         #    归流鱼舱页（左侧竖排第 2 个橙色箱子图标）才能卖全部。
         icon = anchors.get("market_icon", [0.678, 0.876])
-        side = anchors.get("sidebar_cang", [0.053, 0.334])
+        side = anchors.get("sidebar_cang", [0.096, 0.383])
         opened = False
         for attempt in range(3):
             self.operate_click(icon[0], icon[1], interval=1, name="打开鱼舱面板",
@@ -522,6 +571,18 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
             self.log_warning("未能打开归流鱼舱，跳过卖出")
             return {"success": False, "stamina_pre": None, "stamina_post": None}
 
+        # 2b) 鱼舱为空时没有「一键出售」按钮，只有「暂未获得鱼」+「前往钓鱼」。
+        #     此时必须安全放弃：盲点 one_click_sell / sell_confirm 会点到无关区域。
+        if not self._ocr_has("一键出售", timeout=2):
+            empty = self._ocr_has("暂未获得鱼", timeout=1)
+            self.log_warning(
+                "归流鱼舱内没有「一键出售」按钮"
+                + ("（鱼舱为空：暂未获得鱼），本轮无可卖渔获，跳过卖出" if empty
+                   else "，跳过卖出以避免误点")
+            )
+            return {"success": False, "stamina_pre": None, "stamina_post": None,
+                    "skipped": "empty_hold" if empty else "no_sell_button"}
+
         # 3) 卖前都市活力（右上角 0/700）
         stamina_pre = self._read_stamina()
         self.log_info(f"卖前都市活力: {stamina_pre}")
@@ -531,16 +592,46 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
         self.operate_click(sell[0], sell[1], interval=1.5, name="一键出售",
                            restore_cursor=False)
         self.sleep(1.0)
-        # 确认框：标题「一键出售」+「确认」按钮
-        confirm = anchors.get("sell_confirm", [0.516, 0.556])
-        self.operate_click(confirm[0], confirm[1], interval=2, name="确认出售",
-                           restore_cursor=False)
-        self.sleep(1.5)
-        success = self._ocr_has("出售成功", timeout=3)
+
+        # 确认框：标题「一键出售」+「取消」/「确认」两颗按钮。
+        # 2026-12-08 实测：v1.1.2 之前 sell_confirm=(0.516,0.556) 落在**鱼的图标行**，
+        # 完全没点到按钮，确认框一直开着 → 卖鱼静默失败。
+        # 实测两颗按钮 OCR box（2560x1439）：取消 (957,913,83,53)、确认 (1512,910,93,58)，
+        # box 的 x/y 是**左上角**，必须取中心：确认中心 ≈ (0.6088, 0.6525)。
+        # 优先 OCR 定位（鱼多时弹窗可能变高），失败退回固定坐标；点完复检，
+        # 仍开着就重试一次（单次点空会让确认框卡住）。
+        success = None
+        for attempt in range(2):
+            confirm = self._find_confirm_button()
+            if confirm is None:
+                confirm = anchors.get("sell_confirm", [0.609, 0.655])
+                self.log_info(f"未 OCR 到「确认」按钮，退回固定坐标 {confirm}")
+            self.log_info(
+                f"点击确认出售 @归一化({confirm[0]:.4f}, {confirm[1]:.4f})"
+                f"（第{attempt + 1}次）"
+            )
+            self.operate_click(confirm[0], confirm[1], interval=2, name="确认出售",
+                               restore_cursor=False)
+            self.sleep(1.5)
+            success = self._ocr_has("出售成功", timeout=3)
+            if success:
+                break
+            # 确认框若还开着，说明点空了，重试
+            if not self._ocr_has("点击确认后将一键出售", timeout=1):
+                break
+            self.log_warning("确认框仍在，重试点击「确认」")
+
         if success:
             self.log_info("出售成功，归流鱼舱已清空")
         else:
             self.log_warning("未见「出售成功」提示，请人工确认是否已卖出")
+            # 确认框可能还开着（点空了），点「取消」安全退出，避免卡在弹窗
+            if self._ocr_has("点击确认后将一键出售", timeout=1):
+                cancel = anchors.get("sell_cancel", [0.391, 0.655])
+                self.log_warning("确认框仍在，点「取消」安全退出")
+                self.operate_click(cancel[0], cancel[1], interval=1, name="取消出售",
+                                   restore_cursor=False)
+                self.sleep(1.0)
 
         # 5) 卖后都市活力
         stamina_post = self._read_stamina()
