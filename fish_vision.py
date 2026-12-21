@@ -37,30 +37,32 @@ RING_PINK_BG_MIN = 20
 
 # 技能冷却（秒）：Q=2s（鱼叉，主输出）、W=5s（渔网）、E=10s（大招）。
 SKILL_CD = {"q": 2.0, "w": 5.0, "e": 10.0}
-SKILL_ORDER = ("q", "w", "e")   # 按 CD 从短到长
+# 释放优先级：与官方 FishFrenzyTask 一致，E（10s 大招）> W（5s 渔网）> Q（2s）
+SKILL_ORDER = ("e", "w", "q")
 
-# 反应余量：按键到游戏生效有延迟（输入延迟+动画），卡死在 CD 边界
-# 会按在冷却尾巴上白放一发。默认多等 0.2s。
+# 反应余量：仅在拿不到图标就绪状态、退回软计时兜底时使用。
 SKILL_CD_MARGIN = 0.2
 
 
-def choose_weapon(now, ready_at, allowed=("q", "w", "e"), cd=None, current=None):
+def choose_weapon(now, ready_at, allowed=("q", "w", "e"), cd=None, current=None,
+                  ready_keys=None):
     """挑选一个可以发射的渔具，返回 (键名 或 None, 需等待秒数)。
 
     Q/W/E 是「切换渔具」键，发射靠左键；每个渔具发射后各自进入 CD。
     纯逻辑、无副作用，便于离线单测。
-      * 就绪 = now >= ready_at[key]；
-      * **优先当前渔具**：已经装好且就绪就不用切换（省 0.15s 切换延时）；
-      * 当前渔具在冷却时，选就绪里 CD 最短的（Q 最高频）；
-      * 全冷却返回 (None, 最近就绪等待时间)。
+      * ready_keys 不为 None 时（来自 detect_ready_skills 的图标就绪检测），
+        只按真实 UI 状态判断就绪，并按 E > W > Q 的优先级取第一个；
+      * ready_keys 为 None 时退回旧的就绪时间表（兜底路径），优先级相同；
+      * 全不就绪返回 (None, 最近就绪等待时间)。
     """
     cd = cd or SKILL_CD
     keys = [k for k in SKILL_ORDER if k in allowed]
-    ready = [k for k in keys if now >= ready_at.get(k, 0.0)]
+    if ready_keys is not None:
+        ready = [k for k in keys if k in ready_keys]
+    else:
+        ready = [k for k in keys if now >= ready_at.get(k, 0.0)]
     if ready:
-        if current in ready:
-            return current, 0.0
-        return min(ready, key=lambda k: cd[k]), 0.0
+        return ready[0], 0.0
     waits = [max(0.0, ready_at.get(k, 0.0) - now) for k in keys]
     return None, (min(waits) if waits else 0.0)
 

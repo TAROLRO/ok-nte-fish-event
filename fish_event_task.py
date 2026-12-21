@@ -142,9 +142,11 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
         self._last_fire = 0.0
         self._current_weapon = None   # 当前装备的渔具（粉环位置）
         self._skill_ready_at = {"q": 0.0, "w": 0.0, "e": 0.0}
+        self._fire_guard_until = {"q": 0.0, "w": 0.0, "e": 0.0}
         self._observe_stats = {
             "frames": 0, "fish_frames": 0, "fish_total": 0,
             "fires": 0, "waits": 0, "fire_q": 0, "fire_w": 0, "fire_e": 0,
+            "confirm_retry": 0, "fire_unconfirmed": 0,
         }
 
     # ------------------------------------------------------------------
@@ -299,17 +301,24 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
         stall_since = time.time()
 
         miss = 0
+        last_scene_at = 0.0
+        last_count_at = 0.0
         while time.time() < deadline:
-            if not self._in_fishing_scene():
-                # 防抖：OCR 单帧抖动很常见（光效遮挡「捕获数」），
-                # 连续 3 次读不到才判定本轮真正结束（弹「获得」结算）。
-                miss += 1
-                if miss >= 3:
-                    self.log_info("已离开钓鱼场景，本轮结束")
-                    break
-                self.sleep(0.15)
-                continue
-            miss = 0
+            now = time.time()
+            # 场景判定是全屏 OCR，逐帧跑会把开火节奏拖到几百毫秒；
+            # 每 0.7s 检查一次，持续读不到才判本轮结束。
+            if now - last_scene_at >= 0.7:
+                last_scene_at = now
+                if not self._in_fishing_scene():
+                    # 防抖：OCR 单帧抖动很常见（光效遮挡「捕获数」），
+                    # 连续 3 次读不到才判定本轮真正结束（弹「获得」结算）。
+                    miss += 1
+                    if miss >= 3:
+                        self.log_info("已离开钓鱼场景，本轮结束")
+                        break
+                    self.sleep(0.15)
+                    continue
+                miss = 0
 
             frame = self.frame
             fish = detect_highlight_fish(frame, p) if frame is not None else []
@@ -324,8 +333,11 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
                     f"检测: 帧{stats['frames']} 鱼{len(fish)} 累计有色帧{stats['fish_frames']}"
                 )
 
-            # 读取右下捕获数
-            count = self._read_catch_count()
+            # 读取右下捕获数（同样节流，避免占住开火窗口）
+            count = None
+            if now - last_count_at >= 0.8:
+                last_count_at = now
+                count = self._read_catch_count()
             if count is not None and count > last_count:
                 self.log_info(f"捕获数 {last_count} -> {count}")
                 last_count = count
@@ -342,12 +354,12 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
             if fish and not observe:
                 now = time.time()
                 if now - self._last_fire >= fire_interval:
-                    # 基于真实 CD 的就绪调度（Q2/W5/E10），不盲轮切
-                    weapon, wait = self._pick_ready_weapon(now)
+                    # 图标就绪优先（E > W > Q）；拿不到 UI 读数才退回 CD 计时
+                    weapon, wait = self._pick_ready_weapon(now, frame)
                     if weapon is None:
                         stats["waits"] = stats.get("waits", 0) + 1
-                        # 睡到最近就绪的技能（不超过 0.5s，保持响应）
-                        self.sleep(min(max(wait, 0.05), 0.5))
+                        # 少量等待保持响应（图标就绪后立即再查）
+                        self.sleep(min(max(wait, 0.05), 0.2))
                         continue
                     # 选择得分最高的鱼（离得近/高亮强）
                     x, y, ww, hh, score = fish[0]
@@ -378,22 +390,30 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
                     fired_at = time.time()
                     self._last_fire = fired_at
                     self._mark_fired(weapon, fired_at)
+                    self._fire_guard_until[weapon] = fired_at + 0.35
                     stats["fires"] += 1
                     stats[f"fire_{weapon}"] = stats.get(f"fire_{weapon}", 0) + 1
+                    # 5) 闭环确认：图标没进冷却 = 被吞了，补点而不是空等 10s
+                    self._confirm_fire(
+                        weapon,
+                        cx / frame2.shape[1] if frame2 is not None else cx / frame.shape[1],
+                        cy / frame2.shape[0] if frame2 is not None else cy / frame.shape[0],
+                    )
             self.sleep(0.08)
 
     # 技能冷却（秒）：Q=2s、W=5s、E=10s（钓鱼场景左下角 Q/W/E）。
     SKILL_CD = {"q": 2.0, "w": 5.0, "e": 10.0}
     SKILL_CD_MARGIN = 0.2   # 反应余量，避免卡 CD 边界空按
 
-    def _pick_ready_weapon(self, now):
+    def _pick_ready_weapon(self, now, frame=None):
         """挑一个可发射的渔具，返回 (键名, 需等待秒数)。
 
-        机制（2026-12-02 用户确认）：
+        机制（2026-12-02 用户确认 + 官方 FishFrenzyTask 做法）：
           * Q/W/E 是「切换渔具」键，左键才是发射；
-          * 每个渔具发射后各自进入 CD：Q2s / W5s / E10s；
-          * 优先复用当前渔具（省切换延时），当前在冷却就换就绪的；
-          * 全冷却时返回 (None, 最近就绪等待秒数)，主循环睡到那时。
+          * 以「图标当前是否就绪」为准（detect_ready_skills，就绪≈白图标，
+            冷却时灰遮罩+数字），不再用软计时推断就绪；
+          * 优先级与官方一致：E（10s 大招）> W（5s）> Q（2s）；
+          * 图标读数不可用时才退回 Q2/W5/E10 的软计时兜底。
         """
         mode = str(self.config.get(self.CONF_WEAPON_MODE, self.WEAPON_AUTO))
         if mode.startswith("自动"):
@@ -404,11 +424,27 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
                    self.WEAPON_E: "e"}.get(mode)
             allowed = {key} if key else {"q", "w", "e"}
 
-        # 纯 CD 计时：用户实测 Q2/W5/E10 是硬数据。调度逻辑抽到
-        # choose_weapon 便于单测；传入 current 以优先复用当前渔具。
+        if frame is None:
+            frame = self.frame
+        ready_keys = None
+        if frame is not None:
+            ready_keys = [
+                k for k in detect_ready_skills(frame)
+                if now >= self._fire_guard_until.get(k, 0.0)
+            ]
+            if not ready_keys:
+                # 防呆：像素就绪检测全灭但软计时已到点 → 退回计时兜底，
+                # 避免图标阈值失配时整个任务一发都不打。
+                timer_ready = [
+                    k for k in allowed
+                    if now >= self._skill_ready_at.get(k, 0.0)
+                ]
+                if timer_ready:
+                    ready_keys = None
         return choose_weapon(
             now, self._skill_ready_at, allowed, self.SKILL_CD,
             current=getattr(self, "_current_weapon", None),
+            ready_keys=ready_keys,
         )
 
     # 切换渔具后到左键发射的间隔（秒）。W（渔网）前摇更长，容易没放出来，
@@ -447,7 +483,8 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
 
         # 用 action_name 限频（按动作名独立计时），避免与 click 共享
         # last_click_time 导致按键被静默丢弃。
-        sent = self.send_key(key, action_name="fish_switch_weapon", interval=0.1)
+        sent = self.send_key(key, action_name="fish_switch_weapon",
+                             interval=0.15, down_time=0.05)
         if not sent:
             self.log_warning(f"切换键 {key.upper()} 未发出（限频），本轮跳过发射")
             return False
@@ -490,6 +527,37 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
         if not hasattr(self, "_skill_ready_at"):
             self._skill_ready_at = {"q": 0.0, "w": 0.0, "e": 0.0}
         self._skill_ready_at[key] = fired_at + self.SKILL_CD[key] + self.SKILL_CD_MARGIN
+
+    FIRE_CONFIRM_RETRIES = 2      # 首点后再补点的最大次数
+    FIRE_CONFIRM_DELAY = 0.16     # 点击后等图标转入冷却的观察时间
+
+    def _confirm_fire(self, weapon, cx_norm, cy_norm):
+        """发射后确认技能图标真的进入冷却（复用官方 click_skill 的闭环思路）。
+
+        官方 BaseChar.click_skill：按下后检查 skill_available() 是否变 False
+        （图标变灰/出现冷却数字），没变就继续重试 —— 而不是「点了就算成功」。
+        这里同样以「该键不再出现在就绪列表」为成功；如果图标仍亮着，说明
+        这一发被切换/前摇吞了，就再补点一次左键（不重记 10 秒 CD）。
+        """
+        for attempt in range(self.FIRE_CONFIRM_RETRIES + 1):
+            self.sleep(self.FIRE_CONFIRM_DELAY)
+            frame = self.frame
+            if frame is None:
+                return True
+            if weapon not in detect_ready_skills(frame):
+                return True
+            if attempt < self.FIRE_CONFIRM_RETRIES:
+                self._observe_stats["confirm_retry"] = (
+                    self._observe_stats.get("confirm_retry", 0) + 1
+                )
+                self.operate_click(cx_norm, cy_norm,
+                                   name=f"补发捕鱼({weapon.upper()})",
+                                   restore_cursor=False)
+        self._observe_stats["fire_unconfirmed"] = (
+            self._observe_stats.get("fire_unconfirmed", 0) + 1
+        )
+        self.log_warning(f"{weapon.upper()} 点击后图标仍显示就绪（未确认放开）")
+        return False
 
     def _read_catch_count(self):
         """读右下角捕获数（形如「12 条」）。
