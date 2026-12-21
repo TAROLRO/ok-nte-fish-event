@@ -56,6 +56,8 @@ logger = Logger.get_logger(__name__)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROFILE_NAME = "fish_event_profile.json"
+# 官方 FishFrenzyTask 的右下角确认弹窗区域（归一化）。
+RIGHT_BOTTOM_CONFIRM_BOX = (0.905, 0.807, 0.983, 0.927)
 
 
 def _load_profile():
@@ -253,6 +255,27 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
             self.sleep(0.3)
         return None
 
+    def _handle_right_bottom_confirm(self):
+        """复用官方 FishFrenzyTask 的右下角确认弹窗处理。
+
+        捕鱼/结算过程中偶尔会弹出右下角确认按钮，不点掉会挡住后续操作。
+        官方做法：固定区域 (0.905, 0.807, 0.983, 0.927) 内找确认图标并点击。
+        """
+        try:
+            box = self.box_of_screen(*RIGHT_BOTTOM_CONFIRM_BOX, name="fish_confirm")
+            btn = self.find_confirm(box=box)
+            if not btn:
+                return False
+            self.log_info("检测到右下角确认弹窗，点击确认")
+            try:
+                self.wait_click_confirm(range=box)
+            except Exception:
+                self.click_box(btn, after_sleep=0.5, move=True)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"right-bottom confirm check failed: {exc}")
+            return False
+
     def _enter_from_chair(self):
         """从钓鱼椅子进入：F -> 捕鱼准备面板 -> 开始捕鱼。
 
@@ -303,8 +326,18 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
         miss = 0
         last_scene_at = 0.0
         last_count_at = 0.0
+        self._confirm_check_at = 0.0
         while time.time() < deadline:
             now = time.time()
+            # 官方 FishFrenzyTask：右下角出现确认弹窗时先点掉再继续开火。
+            if (
+                not observe
+                and now - getattr(self, "_confirm_check_at", 0.0) >= 0.6
+            ):
+                self._confirm_check_at = now
+                if self._handle_right_bottom_confirm():
+                    self.sleep(0.3)
+                    continue
             # 场景判定是全屏 OCR，逐帧跑会把开火节奏拖到几百毫秒；
             # 每 0.7s 检查一次，持续读不到才判本轮结束。
             if now - last_scene_at >= 0.7:
@@ -314,6 +347,10 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
                     # 连续 3 次读不到才判定本轮真正结束（弹「获得」结算）。
                     miss += 1
                     if miss >= 3:
+                        if not observe and self._handle_right_bottom_confirm():
+                            miss = 0
+                            self.sleep(0.5)
+                            continue
                         self.log_info("已离开钓鱼场景，本轮结束")
                         break
                     self.sleep(0.15)
@@ -685,8 +722,9 @@ class FishEventTask(NTEOneTimeTask, BaseNTETask):
         blank = anchors.get("dialog_blank", [0.5, 0.85])
         self.log_info("开始卖鱼流程（归流鱼舱）...")
 
-        # 1) 关闭「获得」结算弹窗（点底部空白，无弹窗时无害）
-        self.operate_click(blank[0], blank[1], interval=1, name="关闭获得弹窗")
+        # 1) 关闭「获得」结算弹窗：优先点官方右下角确认按钮，找不到再点底部空白
+        if not self._handle_right_bottom_confirm():
+            self.operate_click(blank[0], blank[1], interval=1, name="关闭获得弹窗")
         self.sleep(1.0)
 
         # 2) 准备面板 -> 打开鱼舱面板 -> **点侧边栏第二项切到【归流鱼舱】**
